@@ -1,5 +1,335 @@
 namespace Rbt.Ssh
 
+#if RBT
+open System
+
+/// Native rbt-crypto backend supplied explicitly by the host runtime (e.g. rbt-os
+/// crypto_* intrinsics or Rbt.Crypto.Primitives). Hash algorithm IDs match rbt-crypto:
+/// 1 = SHA-1, 2 = SHA-224, 3 = SHA-256, 4 = SHA-384, 5 = SHA-512.
+type RbtCryptoBackend = {
+    RandomBytes: int -> byte[]
+    Hash: int -> byte[] -> byte[]
+    HmacSha256: byte[] -> byte[] -> byte[]
+    FixedTimeEquals: byte[] -> byte[] -> bool
+    Aes256Ctr: byte[] -> byte[] -> byte[] -> byte[]
+    X25519Base: byte[] -> byte[] option
+    X25519: byte[] -> byte[] -> byte[] option
+    Ed25519PublicKey: byte[] -> byte[] option
+    Ed25519Sign: byte[] -> byte[] -> byte[] option
+    Ed25519Verify: byte[] -> byte[] -> byte[] -> bool
+    RsaPkcs1Verify: byte[] -> byte[] -> int -> byte[] -> int -> bool
+}
+
+/// Minimal RSA public/private parameter holder when System.Security.Cryptography is absent.
+type RsaKeyParameters = {
+    Exponent: byte[]
+    Modulus: byte[]
+}
+
+module Crypto =
+    let mutable private activeBackend : RbtCryptoBackend option = None
+
+    /// Install the rbt-crypto backend used by SSH operations under #if RBT.
+    let installRbtBackend (backend: RbtCryptoBackend) =
+        activeBackend <- Some backend
+
+    let private requireBackend () =
+        match activeBackend with
+        | Some b -> b
+        | None -> failwith "Rbt.Ssh.Crypto: rbt-crypto backend not installed (call Crypto.installRbtBackend)"
+
+    let private writeUInt32BE (v: uint32) =
+        [| byte (v >>> 24); byte (v >>> 16); byte (v >>> 8); byte v |]
+
+    let private readInt32BE (buf: byte[]) (offset: int) =
+        ((int buf.[offset]) <<< 24)
+        ||| ((int buf.[offset + 1]) <<< 16)
+        ||| ((int buf.[offset + 2]) <<< 8)
+        ||| (int buf.[offset + 3])
+
+    let private asciiBytes (s: string) =
+        let out = Array.zeroCreate<byte> s.Length
+        for i = 0 to s.Length - 1 do
+            out.[i] <- byte (int s.[i] &&& 0x7F)
+        out
+
+    let private asciiString (buf: byte[]) (offset: int) (count: int) =
+        let chars = Array.zeroCreate<char> count
+        for i = 0 to count - 1 do
+            chars.[i] <- char buf.[offset + i]
+        String(chars)
+
+    // Curve25519 key exchange backed by rbt-crypto X25519
+    let generateCurve25519KeyPair () =
+        let b = requireBackend ()
+        let privateKey = b.RandomBytes 32
+        match b.X25519Base privateKey with
+        | Some publicKey -> (publicKey, privateKey)
+        | None -> failwith "Rbt.Ssh.Crypto: x25519 base multiplication failed"
+
+    let computeCurve25519SharedSecret (privateKey: byte[]) (peerPublicKey: byte[]) =
+        let b = requireBackend ()
+        if privateKey.Length <> 32 || peerPublicKey.Length <> 32 then
+            Option.None
+        else
+            b.X25519 privateKey peerPublicKey
+
+    // Ed25519 operations backed by rbt-crypto
+    let generateEd25519KeyPair () =
+        let b = requireBackend ()
+        let privateKey = b.RandomBytes 32
+        match b.Ed25519PublicKey privateKey with
+        | Some publicKey -> (publicKey, privateKey)
+        | None -> failwith "Rbt.Ssh.Crypto: ed25519 pubkey derivation failed"
+
+    let signEd25519 (privateKey: byte[]) (data: byte[]) =
+        let b = requireBackend ()
+        match b.Ed25519Sign privateKey data with
+        | Some signature -> signature
+        | None -> failwith "Rbt.Ssh.Crypto: ed25519 signing failed"
+
+    let verifyEd25519 (publicKey: byte[]) (data: byte[]) (signature: byte[]) =
+        let b = requireBackend ()
+        b.Ed25519Verify publicKey data signature
+
+    // RSA PKCS#1 verification backed by rbt-crypto (RSA keygen/signing not supported in RBT target)
+    let generateRsaKeyPair (_keySizeBits: int) : byte[] * RsaKeyParameters =
+        failwith "Rbt.Ssh.Crypto: RSA key generation unavailable under #if RBT; use Ed25519"
+
+    let signRsaSha256 (_parameters: RsaKeyParameters) (_data: byte[]) : byte[] =
+        failwith "Rbt.Ssh.Crypto: RSA signing unavailable under #if RBT; use Ed25519"
+
+    let signRsaSha512 (_parameters: RsaKeyParameters) (_data: byte[]) : byte[] =
+        failwith "Rbt.Ssh.Crypto: RSA signing unavailable under #if RBT; use Ed25519"
+
+    // AES-256-CTR backed by rbt-crypto
+    let aesCtrTransform (key: byte[]) (iv: byte[]) (data: byte[]) =
+        (requireBackend ()).Aes256Ctr key iv data
+
+    let aes256CtrEncrypt = aesCtrTransform
+    let aes256CtrDecrypt = aesCtrTransform
+
+    // HMAC-SHA2-256 backed by rbt-crypto
+    let hmacSha256 (key: byte[]) (data: byte[]) =
+        (requireBackend ()).HmacSha256 key data
+
+    let verifyHmacSha256 (key: byte[]) (data: byte[]) (mac: byte[]) =
+        let b = requireBackend ()
+        let computed = b.HmacSha256 key data
+        computed.Length = mac.Length && b.FixedTimeEquals computed mac
+
+    // SHA-256 hash (rbt-crypto hash alg 3)
+    let sha256 (data: byte[]) =
+        (requireBackend ()).Hash 3 data
+
+    // Random bytes generation backed by rbt-crypto CSPRNG (RDSEED/RDRAND)
+    let randomBytes (count: int) =
+        (requireBackend ()).RandomBytes count
+
+    /// Encode a non-negative big-endian integer as a canonical SSH mpint.
+    let encodePositiveMpint (value: byte[]) =
+        let mutable start = 0
+        while start < value.Length && value.[start] = 0uy do
+            start <- start + 1
+        let padding = start < value.Length && (value.[start] &&& 0x80uy) <> 0uy
+        let length = value.Length - start + (if padding then 1 else 0)
+        let encoded = Array.zeroCreate<byte> (4 + length)
+        encoded.[0] <- byte (length >>> 24)
+        encoded.[1] <- byte (length >>> 16)
+        encoded.[2] <- byte (length >>> 8)
+        encoded.[3] <- byte length
+        let dstOff = 4 + (if padding then 1 else 0)
+        for i = 0 to value.Length - start - 1 do
+            encoded.[dstOff + i] <- value.[start + i]
+        encoded
+
+    // SSH key derivation (RFC 4253 section 7.2)
+    let deriveKey (sharedSecret: byte[]) (exchangeHash: byte[]) (sessionId: byte[]) (keyChar: char) (keyLength: int) =
+        let kMpint = encodePositiveMpint sharedSecret
+        let baseInput = Array.concat [|
+            kMpint
+            exchangeHash
+            [| byte keyChar |]
+            sessionId
+        |]
+        let mutable key = sha256 baseInput
+        while key.Length < keyLength do
+            let extendInput = Array.concat [|
+                kMpint
+                exchangeHash
+                key
+            |]
+            key <- Array.append key (sha256 extendInput)
+        key.[0..keyLength-1]
+
+    // Derive all session keys
+    let deriveAllKeys (sharedSecret: byte[]) (exchangeHash: byte[]) (sessionId: byte[]) : DerivedKeys =
+        {
+            ClientToServerIV = deriveKey sharedSecret exchangeHash sessionId 'A' Constants.IvLength
+            ServerToClientIV = deriveKey sharedSecret exchangeHash sessionId 'B' Constants.IvLength
+            ClientToServerEncryptionKey = deriveKey sharedSecret exchangeHash sessionId 'C' Constants.AesKeyLength
+            ServerToClientEncryptionKey = deriveKey sharedSecret exchangeHash sessionId 'D' Constants.AesKeyLength
+            ClientToServerMacKey = deriveKey sharedSecret exchangeHash sessionId 'E' Constants.MacLength
+            ServerToClientMacKey = deriveKey sharedSecret exchangeHash sessionId 'F' Constants.MacLength
+        }
+
+    // Build SSH Ed25519 public key blob: string "ssh-ed25519" || string public_key
+    let buildEd25519PublicKeyBlob (publicKey: byte[]) =
+        let algorithmName = asciiBytes "ssh-ed25519"
+        Array.concat [|
+            writeUInt32BE (uint32 algorithmName.Length)
+            algorithmName
+            writeUInt32BE (uint32 publicKey.Length)
+            publicKey
+        |]
+
+    // Build SSH RSA public key blob: string "ssh-rsa" || mpint e || mpint n
+    let buildRsaPublicKeyBlob (parameters: RsaKeyParameters) =
+        let algorithmName = asciiBytes "ssh-rsa"
+        let encodeMpint (value: byte[]) =
+            let mutable startIdx = 0
+            while startIdx < value.Length - 1 && value.[startIdx] = 0uy do
+                startIdx <- startIdx + 1
+            let trimmed = value.[startIdx..]
+            let needsPadding = trimmed.Length > 0 && (trimmed.[0] &&& 0x80uy) <> 0uy
+            let mpint = if needsPadding then Array.append [| 0uy |] trimmed else trimmed
+            Array.append (writeUInt32BE (uint32 mpint.Length)) mpint
+        Array.concat [|
+            writeUInt32BE (uint32 algorithmName.Length)
+            algorithmName
+            encodeMpint parameters.Exponent
+            encodeMpint parameters.Modulus
+        |]
+
+    // Build SSH Ed25519 signature blob
+    let buildEd25519SignatureBlob (signature: byte[]) =
+        let algorithmName = asciiBytes "ssh-ed25519"
+        Array.concat [|
+            writeUInt32BE (uint32 algorithmName.Length)
+            algorithmName
+            writeUInt32BE (uint32 signature.Length)
+            signature
+        |]
+
+    // Build SSH RSA signature blob
+    let buildRsaSignatureBlob (algorithmName: string) (signature: byte[]) =
+        let algorithmNameBytes = asciiBytes algorithmName
+        Array.concat [|
+            writeUInt32BE (uint32 algorithmNameBytes.Length)
+            algorithmNameBytes
+            writeUInt32BE (uint32 signature.Length)
+            signature
+        |]
+
+    let createEd25519HostKey () =
+        let (publicKey, privateKey) = generateEd25519KeyPair ()
+        {
+            KeyType = HostKeyType.Ed25519
+            PublicKeyBlob = buildEd25519PublicKeyBlob publicKey
+            PrivateKey = (publicKey, privateKey) :> obj
+        }
+
+    let createRsaHostKey (keySizeBits: int) =
+        let (_, parameters) = generateRsaKeyPair keySizeBits
+        {
+            KeyType = HostKeyType.Rsa
+            PublicKeyBlob = buildRsaPublicKeyBlob parameters
+            PrivateKey = parameters :> obj
+        }
+
+    let signWithHostKey (hostKey: HostKey) (data: byte[]) (algorithmHint: string option) =
+        match hostKey.KeyType with
+        | HostKeyType.Ed25519 ->
+            let (_, privateKey) = hostKey.PrivateKey :?> (byte[] * byte[])
+            let signature = signEd25519 privateKey data
+            buildEd25519SignatureBlob signature
+        | HostKeyType.Rsa ->
+            let parameters = hostKey.PrivateKey :?> RsaKeyParameters
+            let useAlgorithm = defaultArg algorithmHint Algorithms.HOSTKEY_RSA_SHA2_256
+            match useAlgorithm with
+            | alg when alg = Algorithms.HOSTKEY_RSA_SHA2_512 ->
+                buildRsaSignatureBlob "rsa-sha2-512" (signRsaSha512 parameters data)
+            | _ ->
+                buildRsaSignatureBlob "rsa-sha2-256" (signRsaSha256 parameters data)
+
+    let parsePublicKeyBlob (blob: byte[]) =
+        if blob.Length < 4 then
+            Option.None
+        else
+            let algorithmNameLen = readInt32BE blob 0
+            if algorithmNameLen < 0 || blob.Length < 4 + algorithmNameLen then
+                Option.None
+            else
+                let algorithmName = asciiString blob 4 algorithmNameLen
+                let remainder = blob.[4 + algorithmNameLen..]
+                Option.Some(algorithmName, remainder)
+
+    let private parseRsaExponent (exponent: byte[]) =
+        if exponent.Length = 0 || exponent.Length > 4 then
+            Option.None
+        else
+            let mutable v = 0
+            for i = 0 to exponent.Length - 1 do
+                v <- (v <<< 8) ||| int exponent.[i]
+            if v >= 3 && v % 2 = 1 then Option.Some v else Option.None
+
+    let verifyPublicKeySignature (expectedAlgorithm: string) (publicKeyBlob: byte[]) (signatureBlob: byte[]) (data: byte[]) =
+        match parsePublicKeyBlob publicKeyBlob, parsePublicKeyBlob signatureBlob with
+        | Option.Some(keyAlg, keyData), Option.Some(sigAlg, sigData)
+            when sigAlg = expectedAlgorithm &&
+                 ((keyAlg = "ssh-ed25519" && sigAlg = "ssh-ed25519") ||
+                  (keyAlg = "ssh-rsa" && (sigAlg = "ssh-rsa" || sigAlg = "rsa-sha2-256" || sigAlg = "rsa-sha2-512"))) ->
+            if sigData.Length < 4 then
+                false
+            else
+                let sigLen = readInt32BE sigData 0
+                if sigLen < 0 || sigData.Length < 4 + sigLen then
+                    false
+                else
+                    let signature = sigData.[4..4+sigLen-1]
+                    match keyAlg with
+                    | "ssh-ed25519" ->
+                        if keyData.Length < 4 then
+                            false
+                        else
+                            let keyLen = readInt32BE keyData 0
+                            if keyLen < 0 || keyData.Length < 4 + keyLen then
+                                false
+                            else
+                                let rawKey = keyData.[4..4+keyLen-1]
+                                verifyEd25519 rawKey data signature
+                    | "ssh-rsa" ->
+                        let readMpint (mpintData: byte[]) (offset: int) =
+                            if offset + 4 > mpintData.Length then Option.None
+                            else
+                                let len = readInt32BE mpintData offset
+                                if len < 0 || offset + 4 + len > mpintData.Length then Option.None
+                                else
+                                    let value = mpintData.[offset+4..offset+4+len-1]
+                                    let trimmed =
+                                        if value.Length > 0 && value.[0] = 0uy then value.[1..]
+                                        else value
+                                    Option.Some(trimmed, offset + 4 + len)
+                        match readMpint keyData 0 with
+                        | Option.None -> false
+                        | Option.Some(exponent, nextOffset) ->
+                            match readMpint keyData nextOffset, parseRsaExponent exponent with
+                            | Option.Some(modulus, _), Option.Some expInt ->
+                                let b = requireBackend ()
+                                let hashAlg =
+                                    match sigAlg with
+                                    | "rsa-sha2-512" -> 5
+                                    | "rsa-sha2-256" -> 3
+                                    | "ssh-rsa" -> 1
+                                    | _ -> 0
+                                if hashAlg = 0 then false
+                                else
+                                    let digest = b.Hash hashAlg data
+                                    b.RsaPkcs1Verify signature modulus expInt digest hashAlg
+                            | _ -> false
+                    | _ -> false
+        | _ -> false
+#else
 open System
 open System.Security.Cryptography
 open NSec.Cryptography
@@ -408,3 +738,4 @@ module Crypto =
                         with _ -> false
                     | _ -> false
         | _ -> false
+#endif

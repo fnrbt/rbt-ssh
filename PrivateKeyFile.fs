@@ -45,7 +45,11 @@ module PrivateKeyFile =
     let private toBig (value: byte[]) = Numerics.BigInteger(value, isUnsigned = true, isBigEndian = true)
     let private fromBig (value: Numerics.BigInteger) = value.ToByteArray(isUnsigned = true, isBigEndian = true)
 
-    let private rsaKey (reader: Reader) =
+    let private rsaKey (reader: Reader) : HostKey =
+#if RBT
+        ignore reader
+        failwith "RSA private keys unsupported under RBT; use Ed25519"
+#else
         let n = unsigned (reader.Bytes())
         let e = unsigned (reader.Bytes())
         let d = unsigned (reader.Bytes())
@@ -69,6 +73,7 @@ module PrivateKeyFile =
         { KeyType = HostKeyType.Rsa
           PublicKeyBlob = Crypto.buildRsaPublicKeyBlob parameters
           PrivateKey = parameters :> obj }
+#endif
 
     let private ed25519Key (reader: Reader) =
         let publicKey = reader.Bytes()
