@@ -10,6 +10,7 @@
     <Compile Include="CryptoRegressionTests.fs" />
     <Compile Include="ClientRegressionTests.fs" />
     <Compile Include="ServerRegressionTests.fs" />
+    <Compile Include="RbtServerTests.fs" />
     <Compile Include="ClientTests.fs" />
   </ItemGroup>
 

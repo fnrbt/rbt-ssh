@@ -242,11 +242,13 @@ type ChannelState = {
     ProgramStarted: bool
     PtyRequested: bool
     PtyTerm: string option
+#if !RBT
     /// Completed when the peer grants more outbound window credit. A sender
     /// that cannot fit its next packet waits on this instead of failing, and
     /// each CHANNEL_WINDOW_ADJUST replaces it so a wait always observes the
     /// adjustment that follows its own check.
     WindowSignal: System.Threading.Tasks.TaskCompletionSource<unit>
+#endif
 }
 
 module ChannelState =
@@ -263,9 +265,11 @@ module ChannelState =
         ProgramStarted = false
         PtyRequested = false
         PtyTerm = None
+#if !RBT
         WindowSignal =
             System.Threading.Tasks.TaskCompletionSource<unit>(
                 System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously)
+#endif
     }
 
 /// Host key types
@@ -295,6 +299,19 @@ type HostKeyVerification =
     | Fingerprint of expectedFingerprints: string list
     | Custom of verify: (string -> byte[] -> bool)
 
+/// SSH error types
+type SshError =
+    | ProtocolError of message: string
+    | CryptoError of message: string
+    | AuthenticationError of message: string
+    | ChannelError of message: string
+    | ConnectionError of message: string
+    | Disconnected of reason: uint32 * description: string
+
+/// Result type alias for SSH operations
+type SshResult<'T> = Result<'T, SshError>
+
+#if !RBT
 /// Client configuration
 type ClientConfig = {
     ClientVersion: string
@@ -311,18 +328,6 @@ module ClientConfig =
         ConnectTimeout = TimeSpan.FromSeconds(30.0)
         HostKeyVerification = Fingerprint []
     }
-
-/// SSH error types
-type SshError =
-    | ProtocolError of message: string
-    | CryptoError of message: string
-    | AuthenticationError of message: string
-    | ChannelError of message: string
-    | ConnectionError of message: string
-    | Disconnected of reason: uint32 * description: string
-
-/// Result type alias for SSH operations
-type SshResult<'T> = Result<'T, SshError>
 
 /// Server configuration
 type ServerConfig = {
@@ -362,6 +367,7 @@ type ChannelCallbacks = {
     OnShellRequest: uint32 -> Async<bool>
     OnExecRequest: uint32 -> string -> Async<bool>
 }
+#endif
 
 /// Constants
 module Constants =

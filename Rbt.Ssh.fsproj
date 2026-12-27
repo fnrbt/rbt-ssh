@@ -21,6 +21,7 @@
     <Compile Include="Crypto.fs" />
     <Compile Include="PrivateKeyFile.fs" />
     <Compile Include="Packet.fs" />
+    <Compile Include="RbtServer.fs" />
     <Compile Include="Transport.fs" />
     <Compile Include="KeyExchange.fs" />
     <Compile Include="Auth.fs" />

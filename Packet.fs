@@ -1,16 +1,153 @@
 namespace Rbt.Ssh
 
 open System
+#if !RBT
 open System.IO
 open System.Text
+#endif
 
 module Packet =
+
+#if RBT
+    let private utf8Encode (s: string) : byte[] =
+        let buf = Array.zeroCreate<byte> (s.Length * 4)
+        let mutable n = 0
+        let mutable i = 0
+        while i < s.Length do
+            let c = int s.[i]
+            let mutable cp = c
+            if c >= 0xD800 && c < 0xDC00 && i + 1 < s.Length then
+                let lo = int s.[i + 1]
+                if lo >= 0xDC00 && lo < 0xE000 then
+                    cp <- 0x10000 + ((c - 0xD800) <<< 10) + (lo - 0xDC00)
+                    i <- i + 1
+                else
+                    cp <- 0xFFFD
+            elif c >= 0xD800 && c < 0xE000 then
+                cp <- 0xFFFD
+            if cp < 0x80 then
+                buf.[n] <- byte cp
+                n <- n + 1
+            elif cp < 0x800 then
+                buf.[n] <- byte (0xC0 ||| (cp >>> 6))
+                buf.[n + 1] <- byte (0x80 ||| (cp &&& 0x3F))
+                n <- n + 2
+            elif cp < 0x10000 then
+                buf.[n] <- byte (0xE0 ||| (cp >>> 12))
+                buf.[n + 1] <- byte (0x80 ||| ((cp >>> 6) &&& 0x3F))
+                buf.[n + 2] <- byte (0x80 ||| (cp &&& 0x3F))
+                n <- n + 3
+            else
+                buf.[n] <- byte (0xF0 ||| (cp >>> 18))
+                buf.[n + 1] <- byte (0x80 ||| ((cp >>> 12) &&& 0x3F))
+                buf.[n + 2] <- byte (0x80 ||| ((cp >>> 6) &&& 0x3F))
+                buf.[n + 3] <- byte (0x80 ||| (cp &&& 0x3F))
+                n <- n + 4
+            i <- i + 1
+        if n = buf.Length then buf
+        else
+            let out = Array.zeroCreate<byte> n
+            for j = 0 to n - 1 do out.[j] <- buf.[j]
+            out
+
+    let private utf8Decode (data: byte[]) (offset: int) (length: int) : string =
+        if length <= 0 then ""
+        else
+            let chars = Array.zeroCreate<char> (length * 2)
+            let mutable n = 0
+            let mutable i = offset
+            let endOff = offset + length
+            while i < endOff do
+                let b0 = int data.[i]
+                if b0 < 0x80 then
+                    chars.[n] <- char b0
+                    n <- n + 1
+                    i <- i + 1
+                elif (b0 &&& 0xE0) = 0xC0 && i + 1 < endOff then
+                    let b1 = int data.[i + 1]
+                    if (b1 &&& 0xC0) = 0x80 then
+                        let cp = ((b0 &&& 0x1F) <<< 6) ||| (b1 &&& 0x3F)
+                        chars.[n] <- char (if cp >= 0x80 then cp else 0xFFFD)
+                        i <- i + 2
+                    else
+                        chars.[n] <- char 0xFFFD
+                        i <- i + 1
+                    n <- n + 1
+                elif (b0 &&& 0xF0) = 0xE0 && i + 2 < endOff then
+                    let b1 = int data.[i + 1]
+                    let b2 = int data.[i + 2]
+                    if (b1 &&& 0xC0) = 0x80 && (b2 &&& 0xC0) = 0x80 then
+                        let cp = ((b0 &&& 0x0F) <<< 12) ||| ((b1 &&& 0x3F) <<< 6) ||| (b2 &&& 0x3F)
+                        let valid = cp >= 0x800 && not (cp >= 0xD800 && cp < 0xE000)
+                        chars.[n] <- char (if valid then cp else 0xFFFD)
+                        i <- i + 3
+                    else
+                        chars.[n] <- char 0xFFFD
+                        i <- i + 1
+                    n <- n + 1
+                elif (b0 &&& 0xF8) = 0xF0 && i + 3 < endOff then
+                    let b1 = int data.[i + 1]
+                    let b2 = int data.[i + 2]
+                    let b3 = int data.[i + 3]
+                    if (b1 &&& 0xC0) = 0x80 && (b2 &&& 0xC0) = 0x80 && (b3 &&& 0xC0) = 0x80 then
+                        let cp = ((b0 &&& 0x07) <<< 18) ||| ((b1 &&& 0x3F) <<< 12) ||| ((b2 &&& 0x3F) <<< 6) ||| (b3 &&& 0x3F)
+                        if cp >= 0x10000 && cp <= 0x10FFFF then
+                            let u = cp - 0x10000
+                            chars.[n] <- char (0xD800 + (u >>> 10))
+                            chars.[n + 1] <- char (0xDC00 + (u &&& 0x3FF))
+                            n <- n + 2
+                        else
+                            chars.[n] <- char 0xFFFD
+                            n <- n + 1
+                        i <- i + 4
+                    else
+                        chars.[n] <- char 0xFFFD
+                        n <- n + 1
+                        i <- i + 1
+                else
+                    chars.[n] <- char 0xFFFD
+                    n <- n + 1
+                    i <- i + 1
+            if n = chars.Length then String(chars)
+            else
+                let out = Array.zeroCreate<char> n
+                for j = 0 to n - 1 do out.[j] <- chars.[j]
+                String(out)
+
+    let private splitComma (str: string) : string list =
+        if str.Length = 0 then []
+        else
+            let mutable parts : string list = []
+            let mutable start = 0
+            for i = 0 to str.Length - 1 do
+                if str.[i] = ',' then
+                    parts <- str.Substring(start, i - start) :: parts
+                    start <- i + 1
+            parts <- str.Substring(start, str.Length - start) :: parts
+            List.rev parts
+
+    let private joinComma (names: string list) : string =
+        let mutable out = ""
+        let mutable first = true
+        for s in names do
+            if first then
+                out <- s
+                first <- false
+            else
+                out <- out + "," + s
+        out
+#endif
 
     /// Read helpers throw ArgumentException for malformed or truncated SSH data.
     /// Offsets and length prefixes are checked before arithmetic or allocation.
     let private requireRange (data: byte[]) (offset: int) (length: int) =
+#if RBT
+        if offset < 0 || length < 0 || offset > data.Length || length > data.Length - offset then
+            invalidArg "data" "Truncated or invalid SSH field"
+#else
         if isNull data || offset < 0 || length < 0 || offset > data.Length || length > data.Length - offset then
             invalidArg "data" "Truncated or invalid SSH field"
+#endif
 
 
     // Read a uint32 from a byte array at offset (big-endian)
@@ -37,7 +174,11 @@ module Packet =
     // Read an SSH string (uint32 length + data)
     let readString (data: byte[]) (offset: int) =
         let start, length = readFieldLength data offset
+#if RBT
+        (utf8Decode data start length, start + length)
+#else
         (Encoding.UTF8.GetString(data, start, length), start + length)
+#endif
 
     // Read raw bytes with length prefix
     let readBytes (data: byte[]) (offset: int) =
@@ -52,8 +193,12 @@ module Packet =
     let readNameList (data: byte[]) (offset: int) =
         let (str, newOffset) = readString data offset
         let names =
+#if RBT
+            splitComma str
+#else
             if String.IsNullOrEmpty(str) then []
             else str.Split(',') |> Array.toList
+#endif
         (names, newOffset)
 
     // Read an mpint (SSH multiprecision integer)
@@ -63,14 +208,22 @@ module Packet =
 
     // Write a uint32 to big-endian bytes
     let writeUint32 (value: uint32) =
+#if RBT
+        [| byte (value >>> 24); byte (value >>> 16); byte (value >>> 8); byte value |]
+#else
         let bytes = BitConverter.GetBytes(value)
         if BitConverter.IsLittleEndian then
             Array.Reverse(bytes)
         bytes
+#endif
 
     // Write an SSH string
     let writeString (str: string) =
+#if RBT
+        let bytes = utf8Encode str
+#else
         let bytes = Encoding.UTF8.GetBytes(str)
+#endif
         Array.append (writeUint32 (uint32 bytes.Length)) bytes
 
     // Write raw bytes with length prefix
@@ -83,7 +236,11 @@ module Packet =
 
     // Write a name-list
     let writeNameList (names: string list) =
+#if RBT
+        writeString (joinComma names)
+#else
         writeString (String.concat "," names)
+#endif
 
     // Write an mpint
     let writeMpint (value: byte[]) =
@@ -100,8 +257,13 @@ module Packet =
     /// Build an aligned SSH packet. Invalid payload, block size, or packet length
     /// throws ArgumentException (writePacket converts it to ProtocolError).
     let buildPacket (payload: byte[]) (blockSize: int) =
+#if RBT
+        if payload.Length = 0 then
+            invalidArg "payload" "SSH payload must contain a message type"
+#else
         if isNull payload || payload.Length = 0 then
             invalidArg "payload" "SSH payload must contain a message type"
+#endif
         if blockSize < 8 || blockSize > 128 then
             invalidArg "blockSize" "Invalid SSH block size"
         // RFC 4253: The total length of (packet_length || padding_length || payload || padding)
