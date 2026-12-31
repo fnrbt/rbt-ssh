@@ -34,7 +34,7 @@ let ``signature algorithm must match the requested algorithm and key type`` () =
     signer.ImportParameters(rsa.PrivateKey :?> System.Security.Cryptography.RSAParameters)
     let sha1 = signer.SignData(data, System.Security.Cryptography.HashAlgorithmName.SHA1, System.Security.Cryptography.RSASignaturePadding.Pkcs1)
     let signature = Crypto.buildRsaSignatureBlob "ssh-rsa" sha1
-    Assert.True(Crypto.verifyPublicKeySignature "ssh-rsa" rsa.PublicKeyBlob signature data)
+    Assert.False(Crypto.verifyPublicKeySignature "ssh-rsa" rsa.PublicKeyBlob signature data)
     Assert.False(Crypto.verifyPublicKeySignature "rsa-sha2-256" rsa.PublicKeyBlob signature data)
     let ed = Crypto.createEd25519HostKey()
     let wrongLabel = Crypto.buildRsaSignatureBlob "rsa-sha2-256" (Crypto.signEd25519 (snd (ed.PrivateKey :?> (byte[] * byte[]))) data)
@@ -141,3 +141,88 @@ let ``server ignores wrong optimistic packet and hashes exact client kexinit`` (
     state <- run (Transport.sendMessage clientStream state NewKeys)
     Assert.True(serverTask.Wait(TimeSpan.FromSeconds 5.0))
     serverTask.Result |> requireOk |> ignore
+
+[<Fact>]
+let ``crypto rejects overflow lengths trailing bytes bad ed25519 length and low-order x25519`` () =
+    // Negative / overflow uint32 length in public key blob
+    Assert.True((Crypto.parsePublicKeyBlob [| 0xFFuy; 0xFFuy; 0xFFuy; 0xFFuy; 0uy |]).IsNone)
+    Assert.True((Crypto.parsePublicKeyBlob [| 0x80uy; 0x00uy; 0x00uy; 0x00uy; 0uy |]).IsNone)
+    // Valid Ed25519 key & sig, then corrupt with trailing bytes or short key
+    let ed = Crypto.createEd25519HostKey()
+    let data = [| 4uy; 5uy; 6uy |]
+    let sigBlob = Crypto.signWithHostKey ed data (Some Algorithms.HOSTKEY_SSH_ED25519)
+    Assert.True(Crypto.verifyPublicKeySignature Algorithms.HOSTKEY_SSH_ED25519 ed.PublicKeyBlob sigBlob data)
+    Assert.False(Crypto.verifyPublicKeySignature Algorithms.HOSTKEY_SSH_ED25519 (Array.append ed.PublicKeyBlob [| 0uy |]) sigBlob data)
+    Assert.False(Crypto.verifyPublicKeySignature Algorithms.HOSTKEY_SSH_ED25519 ed.PublicKeyBlob (Array.append sigBlob [| 0uy |]) data)
+    let shortEdKeyBlob = Crypto.buildEd25519PublicKeyBlob (Array.create 16 1uy)
+    Assert.False(Crypto.verifyPublicKeySignature Algorithms.HOSTKEY_SSH_ED25519 shortEdKeyBlob sigBlob data)
+    // X25519 length check and low-order all-zero rejection
+    let (_, priv) = Crypto.generateCurve25519KeyPair()
+    Assert.True((Crypto.computeCurve25519SharedSecret priv (Array.create 31 1uy)).IsNone)
+    Assert.True((Crypto.computeCurve25519SharedSecret priv (Array.zeroCreate 32)).IsNone)
+
+[<Fact>]
+let ``auth enforces service name mfa available methods identity lock and rejects sha1`` () =
+    use listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+    use client = new TcpClient()
+    client.Connect(IPAddress.Loopback, port)
+    use server = listener.AcceptTcpClient()
+    use serverStream = server.GetStream()
+    let mutable passwordCalls = 0
+    let mutable pubKeyCalls = 0
+    let ed = Crypto.createEd25519HostKey()
+    let callbacks : AuthCallbacks = {
+        ValidatePassword = fun _ pw -> async {
+            passwordCalls <- passwordCalls + 1
+            return if pw = "ok" then Accepted else Rejected
+        }
+        ValidatePublicKey = fun _ _ _ -> async {
+            pubKeyCalls <- pubKeyCalls + 1
+            return PartialSuccess [ "password" ]
+        }
+    }
+    let sessionId = Array.create 32 7uy
+    let tState = TransportState.create "SSH-2.0-test"
+    let aState = Auth.AuthState.create sessionId 10
+
+    // Reject wrong service name
+    let badSvc = Auth.handleAuthRequest serverStream tState aState callbacks (UserAuthRequest("alice", "ssh-other", "password", Password "ok")) |> Async.RunSynchronously
+    Assert.True(Result.isError badSvc)
+    Assert.Equal(0, passwordCalls)
+
+    // Reject legacy SHA-1 ssh-rsa without calling validator
+    let rsaKey = Crypto.createRsaHostKey 2048
+    let sha1Req = Auth.handleAuthRequest serverStream tState aState callbacks (UserAuthRequest("alice", "ssh-connection", "publickey", PublicKey("ssh-rsa", rsaKey.PublicKeyBlob, None))) |> Async.RunSynchronously
+    Assert.True(Result.isOk sha1Req)
+    Assert.Equal(0, pubKeyCalls)
+
+    // PartialSuccess publickey records AuthenticatedPublicKey and restricts AvailableMethods to ["password"]
+    let sigData = Auth.buildPublicKeySignatureData sessionId "alice" "ssh-connection" Algorithms.HOSTKEY_SSH_ED25519 ed.PublicKeyBlob
+    let sigBlob = Crypto.signWithHostKey ed sigData (Some Algorithms.HOSTKEY_SSH_ED25519)
+    let t2, a2, ok2 =
+        Auth.handleAuthRequest serverStream tState aState callbacks (UserAuthRequest("alice", "ssh-connection", "publickey", PublicKey(Algorithms.HOSTKEY_SSH_ED25519, ed.PublicKeyBlob, Some sigBlob)))
+        |> Async.RunSynchronously |> requireOk
+    Assert.False(ok2)
+    Assert.Equal<string list>([ "password" ], a2.AvailableMethods)
+    Assert.True(a2.AuthenticatedPublicKey.IsSome)
+
+    // MFA bypass attempt: repeating "publickey" must NOT invoke ValidatePublicKey
+    let beforeCalls = pubKeyCalls
+    let t3, a3, ok3 =
+        Auth.handleAuthRequest serverStream t2 a2 callbacks (UserAuthRequest("alice", "ssh-connection", "publickey", PublicKey(Algorithms.HOSTKEY_SSH_ED25519, ed.PublicKeyBlob, Some sigBlob)))
+        |> Async.RunSynchronously |> requireOk
+    Assert.False(ok3)
+    Assert.Equal(beforeCalls, pubKeyCalls)
+
+    // Mid-auth username switch must fail
+    let switchRes = Auth.handleAuthRequest serverStream t3 a3 callbacks (UserAuthRequest("bob", "ssh-connection", "password", Password "ok")) |> Async.RunSynchronously
+    Assert.True(Result.isError switchRes)
+
+    // Completing MFA with password preserves AuthenticatedPublicKey
+    let _, a4, ok4 =
+        Auth.handleAuthRequest serverStream t3 a3 callbacks (UserAuthRequest("alice", "ssh-connection", "password", Password "ok"))
+        |> Async.RunSynchronously |> requireOk
+    Assert.True(ok4)
+    Assert.True(a4.AuthenticatedPublicKey.IsSome)

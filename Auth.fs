@@ -46,6 +46,11 @@ module Auth =
             Packet.writeBytes publicKeyBlob
         |]
 
+    let private isAllowedPublicKeyAlgorithm (algorithmName: string) =
+        algorithmName = Algorithms.HOSTKEY_SSH_ED25519
+        || algorithmName = Algorithms.HOSTKEY_RSA_SHA2_256
+        || algorithmName = Algorithms.HOSTKEY_RSA_SHA2_512
+
     // Handle SSH_MSG_USERAUTH_REQUEST
     let handleAuthRequest
         (stream: NetworkStream)
@@ -56,145 +61,150 @@ module Auth =
 
         match msg with
         | UserAuthRequest(userName, serviceName, methodName, methodData) ->
-            let newAuthState = {
-                authState with
-                    Username = Some userName
-                    ServiceName = Some serviceName
-                    AuthAttempts = authState.AuthAttempts + 1
-            }
-
-            if newAuthState.AuthAttempts > newAuthState.MaxAttempts then
-                // Too many attempts, disconnect
+            if serviceName <> "ssh-connection" then
                 let disconnectMsg = Disconnect(
-                    DisconnectReason.SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE,
-                    "Too many authentication attempts",
+                    DisconnectReason.SSH_DISCONNECT_SERVICE_NOT_AVAILABLE,
+                    "Unsupported authentication service",
                     ""
                 )
                 let! _ = Transport.sendMessage stream transportState disconnectMsg
-                return Error (AuthenticationError "Too many authentication attempts")
+                return Error (AuthenticationError $"Unsupported authentication service: {serviceName}")
             else
-                match methodName, methodData with
-                | "none", _ ->
-                    // "none" method always fails but returns available methods
-                    let failureMsg = UserAuthFailure(newAuthState.AvailableMethods, false)
-                    let! sendResult = Transport.sendMessage stream transportState failureMsg
-                    match sendResult with
-                    | Error e -> return Error e
-                    | Ok newTransportState ->
-                        return Ok (newTransportState, newAuthState, false)
+                match authState.Username, authState.ServiceName with
+                | Some prevUser, _ when prevUser <> userName ->
+                    let disconnectMsg = Disconnect(
+                        DisconnectReason.SSH_DISCONNECT_PROTOCOL_ERROR,
+                        "Username cannot change during authentication",
+                        ""
+                    )
+                    let! _ = Transport.sendMessage stream transportState disconnectMsg
+                    return Error (AuthenticationError "Username changed during authentication")
+                | _, Some prevService when prevService <> serviceName ->
+                    let disconnectMsg = Disconnect(
+                        DisconnectReason.SSH_DISCONNECT_PROTOCOL_ERROR,
+                        "Service name cannot change during authentication",
+                        ""
+                    )
+                    let! _ = Transport.sendMessage stream transportState disconnectMsg
+                    return Error (AuthenticationError "Service name changed during authentication")
+                | _ ->
+                    let newAuthState = {
+                        authState with
+                            Username = Some userName
+                            ServiceName = Some serviceName
+                            AuthAttempts = authState.AuthAttempts + 1
+                    }
 
-                | "password", Password(password) ->
-                    // Validate password via callback
-                    let! authResult = authCallbacks.ValidatePassword userName password
-                    match authResult with
-                    | Accepted ->
-                        let successMsg = UserAuthSuccess
-                        let! sendResult = Transport.sendMessage stream transportState successMsg
-                        match sendResult with
-                        | Error e -> return Error e
-                        | Ok newTransportState ->
-                            return Ok (newTransportState, { newAuthState with AuthenticatedPublicKey = None }, true)
-
-                    | Rejected ->
-                        let failureMsg = UserAuthFailure(newAuthState.AvailableMethods, false)
-                        let! sendResult = Transport.sendMessage stream transportState failureMsg
-                        match sendResult with
-                        | Error e -> return Error e
-                        | Ok newTransportState ->
-                            return Ok (newTransportState, newAuthState, false)
-
-                    | PartialSuccess remainingMethods ->
-                        let failureMsg = UserAuthFailure(remainingMethods, true)
-                        let! sendResult = Transport.sendMessage stream transportState failureMsg
-                        match sendResult with
-                        | Error e -> return Error e
-                        | Ok newTransportState ->
-                            return Ok (newTransportState, { newAuthState with AvailableMethods = remainingMethods }, false)
-
-                | "publickey", PublicKey(algorithmName, publicKeyBlob, signatureOpt) ->
-                    match signatureOpt with
-                    | None ->
-                        // Query: check if public key is acceptable
-                        let! authResult = authCallbacks.ValidatePublicKey userName algorithmName publicKeyBlob
-                        match authResult with
-                        | Accepted | PartialSuccess _ ->
-                            // Send PK_OK to indicate the key is acceptable
-                            let pkOkMsg = UserAuthPkOk(algorithmName, publicKeyBlob)
-                            let! sendResult = Transport.sendMessage stream transportState pkOkMsg
-                            match sendResult with
-                            | Error e -> return Error e
-                            | Ok newTransportState ->
-                                return Ok (newTransportState, newAuthState, false)
-
-                        | Rejected ->
-                            let failureMsg = UserAuthFailure(newAuthState.AvailableMethods, false)
+                    if newAuthState.AuthAttempts > newAuthState.MaxAttempts then
+                        // Too many attempts, disconnect
+                        let disconnectMsg = Disconnect(
+                            DisconnectReason.SSH_DISCONNECT_NO_MORE_AUTH_METHODS_AVAILABLE,
+                            "Too many authentication attempts",
+                            ""
+                        )
+                        let! _ = Transport.sendMessage stream transportState disconnectMsg
+                        return Error (AuthenticationError "Too many authentication attempts")
+                    else
+                        let sendFailure (methods: string list) (partialSuccess: bool) (updatedState: AuthState) = async {
+                            let failureMsg = UserAuthFailure(methods, partialSuccess)
                             let! sendResult = Transport.sendMessage stream transportState failureMsg
                             match sendResult with
                             | Error e -> return Error e
                             | Ok newTransportState ->
-                                return Ok (newTransportState, newAuthState, false)
+                                return Ok (newTransportState, updatedState, false)
+                        }
 
-                    | Some signature ->
-                        // Full authentication with signature
-                        // First verify the public key is acceptable
-                        let! authResult = authCallbacks.ValidatePublicKey userName algorithmName publicKeyBlob
-                        match authResult with
-                        | Rejected ->
-                            let failureMsg = UserAuthFailure(newAuthState.AvailableMethods, false)
-                            let! sendResult = Transport.sendMessage stream transportState failureMsg
-                            match sendResult with
-                            | Error e -> return Error e
-                            | Ok newTransportState ->
-                                return Ok (newTransportState, newAuthState, false)
+                        match methodName, methodData with
+                        | "none", _ ->
+                            // "none" method always fails but returns available methods
+                            return! sendFailure newAuthState.AvailableMethods false newAuthState
 
-                        | Accepted | PartialSuccess _ ->
-                            // Verify the signature
-                            let signatureData = buildPublicKeySignatureData
-                                                    newAuthState.SessionId
-                                                    userName
-                                                    serviceName
-                                                    algorithmName
-                                                    publicKeyBlob
+                        | m, _ when not (List.contains m newAuthState.AvailableMethods) ->
+                            // Enforce remaining MFA / allowed methods before invoking validators
+                            return! sendFailure newAuthState.AvailableMethods false newAuthState
 
-                            let signatureValid = Crypto.verifyPublicKeySignature algorithmName publicKeyBlob signature signatureData
-
-                            if signatureValid then
-                                match authResult with
-                                | Accepted ->
-                                    let successMsg = UserAuthSuccess
-                                    let! sendResult = Transport.sendMessage stream transportState successMsg
-                                    match sendResult with
-                                    | Error e -> return Error e
-                                    | Ok newTransportState ->
-                                        return Ok (newTransportState, { newAuthState with AuthenticatedPublicKey = Some(algorithmName, publicKeyBlob) }, true)
-
-                                | PartialSuccess remainingMethods ->
-                                    let failureMsg = UserAuthFailure(remainingMethods, true)
-                                    let! sendResult = Transport.sendMessage stream transportState failureMsg
-                                    match sendResult with
-                                    | Error e -> return Error e
-                                    | Ok newTransportState ->
-                                        return Ok (newTransportState, { newAuthState with AvailableMethods = remainingMethods }, false)
-
-                                | Rejected ->
-                                    // Already handled above
-                                    return Error (AuthenticationError "Unexpected state")
-                            else
-                                let failureMsg = UserAuthFailure(newAuthState.AvailableMethods, false)
-                                let! sendResult = Transport.sendMessage stream transportState failureMsg
+                        | "password", Password(password) ->
+                            // Validate password via callback
+                            let! authResult = authCallbacks.ValidatePassword userName password
+                            match authResult with
+                            | Accepted ->
+                                let successMsg = UserAuthSuccess
+                                let! sendResult = Transport.sendMessage stream transportState successMsg
                                 match sendResult with
                                 | Error e -> return Error e
                                 | Ok newTransportState ->
-                                    return Ok (newTransportState, newAuthState, false)
+                                    return Ok (newTransportState, newAuthState, true)
 
-                | _ ->
-                    // Unknown or unsupported method
-                    let failureMsg = UserAuthFailure(newAuthState.AvailableMethods, false)
-                    let! sendResult = Transport.sendMessage stream transportState failureMsg
-                    match sendResult with
-                    | Error e -> return Error e
-                    | Ok newTransportState ->
-                        return Ok (newTransportState, newAuthState, false)
+                            | Rejected ->
+                                return! sendFailure newAuthState.AvailableMethods false newAuthState
+
+                            | PartialSuccess remainingMethods ->
+                                return! sendFailure remainingMethods true { newAuthState with AvailableMethods = remainingMethods }
+
+                        | "publickey", PublicKey(algorithmName, publicKeyBlob, signatureOpt) ->
+                            if not (isAllowedPublicKeyAlgorithm algorithmName) then
+                                // Reject legacy SHA-1 "ssh-rsa" and unknown signature algorithms
+                                return! sendFailure newAuthState.AvailableMethods false newAuthState
+                            else
+                                match signatureOpt with
+                                | None ->
+                                    // Query: check if public key is acceptable
+                                    let! authResult = authCallbacks.ValidatePublicKey userName algorithmName publicKeyBlob
+                                    match authResult with
+                                    | Accepted | PartialSuccess _ ->
+                                        // Send PK_OK to indicate the key is acceptable
+                                        let pkOkMsg = UserAuthPkOk(algorithmName, publicKeyBlob)
+                                        let! sendResult = Transport.sendMessage stream transportState pkOkMsg
+                                        match sendResult with
+                                        | Error e -> return Error e
+                                        | Ok newTransportState ->
+                                            return Ok (newTransportState, newAuthState, false)
+
+                                    | Rejected ->
+                                        return! sendFailure newAuthState.AvailableMethods false newAuthState
+
+                                | Some signature ->
+                                    // Full authentication with signature
+                                    // First verify the public key is acceptable
+                                    let! authResult = authCallbacks.ValidatePublicKey userName algorithmName publicKeyBlob
+                                    match authResult with
+                                    | Rejected ->
+                                        return! sendFailure newAuthState.AvailableMethods false newAuthState
+
+                                    | Accepted | PartialSuccess _ ->
+                                        // Verify the signature
+                                        let signatureData = buildPublicKeySignatureData
+                                                                newAuthState.SessionId
+                                                                userName
+                                                                serviceName
+                                                                algorithmName
+                                                                publicKeyBlob
+
+                                        let signatureValid = Crypto.verifyPublicKeySignature algorithmName publicKeyBlob signature signatureData
+
+                                        if signatureValid then
+                                            let stateWithKey = { newAuthState with AuthenticatedPublicKey = Some(algorithmName, publicKeyBlob) }
+                                            match authResult with
+                                            | Accepted ->
+                                                let successMsg = UserAuthSuccess
+                                                let! sendResult = Transport.sendMessage stream transportState successMsg
+                                                match sendResult with
+                                                | Error e -> return Error e
+                                                | Ok newTransportState ->
+                                                    return Ok (newTransportState, stateWithKey, true)
+
+                                            | PartialSuccess remainingMethods ->
+                                                return! sendFailure remainingMethods true { stateWithKey with AvailableMethods = remainingMethods }
+
+                                            | Rejected ->
+                                                // Already handled above
+                                                return Error (AuthenticationError "Unexpected state")
+                                        else
+                                            return! sendFailure newAuthState.AvailableMethods false newAuthState
+
+                        | _ ->
+                            // Unknown or unsupported method
+                            return! sendFailure newAuthState.AvailableMethods false newAuthState
 
         | _ ->
             return Error (ProtocolError "Expected USERAUTH_REQUEST")

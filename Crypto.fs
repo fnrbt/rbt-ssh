@@ -41,11 +41,51 @@ module Crypto =
     let private writeUInt32BE (v: uint32) =
         [| byte (v >>> 24); byte (v >>> 16); byte (v >>> 8); byte v |]
 
-    let private readInt32BE (buf: byte[]) (offset: int) =
-        ((int buf.[offset]) <<< 24)
-        ||| ((int buf.[offset + 1]) <<< 16)
-        ||| ((int buf.[offset + 2]) <<< 8)
-        ||| (int buf.[offset + 3])
+    let private tryReadUInt32BE (buf: byte[]) (offset: int) : uint32 option =
+        if isNull buf || offset < 0 || int64 offset + 4L > int64 buf.Length then
+            Option.None
+        else
+            let v =
+                ((uint32 buf.[offset]) <<< 24)
+                ||| ((uint32 buf.[offset + 1]) <<< 16)
+                ||| ((uint32 buf.[offset + 2]) <<< 8)
+                ||| (uint32 buf.[offset + 3])
+            Option.Some v
+
+    let private tryReadLengthPrefixed (buf: byte[]) (offset: int) : (byte[] * int) option =
+        match tryReadUInt32BE buf offset with
+        | Option.None -> Option.None
+        | Option.Some ulen ->
+            let len64 = int64 ulen
+            let start64 = int64 offset + 4L
+            let end64 = start64 + len64
+            if len64 > int64 Int32.MaxValue || end64 > int64 buf.Length then
+                Option.None
+            else
+                let len = int len64
+                let start = int start64
+                let out = Array.zeroCreate<byte> len
+                for i = 0 to len - 1 do
+                    out.[i] <- buf.[start + i]
+                Option.Some(out, int end64)
+
+    let private tryReadPositiveMpint (buf: byte[]) (offset: int) : (byte[] * int) option =
+        match tryReadLengthPrefixed buf offset with
+        | Option.None -> Option.None
+        | Option.Some(raw, nextOffset) ->
+            if raw.Length = 0 then Option.None
+            elif (raw.[0] &&& 0x80uy) <> 0uy then Option.None
+            elif raw.[0] = 0uy then
+                if raw.Length < 2 || (raw.[1] &&& 0x80uy) = 0uy then Option.None
+                else Option.Some(raw.[1..], nextOffset)
+            else
+                Option.Some(raw, nextOffset)
+
+    let private isAllZeroConstantTime (bytes: byte[]) =
+        let mutable acc = 0uy
+        for i = 0 to bytes.Length - 1 do
+            acc <- acc ||| bytes.[i]
+        acc = 0uy
 
     let private asciiBytes (s: string) =
         let out = Array.zeroCreate<byte> s.Length
@@ -69,10 +109,14 @@ module Crypto =
 
     let computeCurve25519SharedSecret (privateKey: byte[]) (peerPublicKey: byte[]) =
         let b = requireBackend ()
-        if privateKey.Length <> 32 || peerPublicKey.Length <> 32 then
+        if isNull privateKey || isNull peerPublicKey || privateKey.Length <> 32 || peerPublicKey.Length <> 32 then
             Option.None
         else
-            b.X25519 privateKey peerPublicKey
+            match b.X25519 privateKey peerPublicKey with
+            | Option.Some secret when secret.Length = 32 && not (isAllZeroConstantTime secret) ->
+                Option.Some secret
+            | _ ->
+                Option.None
 
     // Ed25519 operations backed by rbt-crypto
     let generateEd25519KeyPair () =
@@ -253,16 +297,12 @@ module Crypto =
                 buildRsaSignatureBlob "rsa-sha2-256" (signRsaSha256 parameters data)
 
     let parsePublicKeyBlob (blob: byte[]) =
-        if blob.Length < 4 then
-            Option.None
-        else
-            let algorithmNameLen = readInt32BE blob 0
-            if algorithmNameLen < 0 || blob.Length < 4 + algorithmNameLen then
-                Option.None
-            else
-                let algorithmName = asciiString blob 4 algorithmNameLen
-                let remainder = blob.[4 + algorithmNameLen..]
-                Option.Some(algorithmName, remainder)
+        match tryReadLengthPrefixed blob 0 with
+        | Option.None -> Option.None
+        | Option.Some(algBytes, nextOffset) ->
+            let algorithmName = asciiString algBytes 0 algBytes.Length
+            let remainder = blob.[nextOffset..]
+            Option.Some(algorithmName, remainder)
 
     let private parseRsaExponent (exponent: byte[]) =
         if exponent.Length = 0 || exponent.Length > 4 then
@@ -278,56 +318,34 @@ module Crypto =
         | Option.Some(keyAlg, keyData), Option.Some(sigAlg, sigData)
             when sigAlg = expectedAlgorithm &&
                  ((keyAlg = "ssh-ed25519" && sigAlg = "ssh-ed25519") ||
-                  (keyAlg = "ssh-rsa" && (sigAlg = "ssh-rsa" || sigAlg = "rsa-sha2-256" || sigAlg = "rsa-sha2-512"))) ->
-            if sigData.Length < 4 then
-                false
-            else
-                let sigLen = readInt32BE sigData 0
-                if sigLen < 0 || sigData.Length < 4 + sigLen then
-                    false
-                else
-                    let signature = sigData.[4..4+sigLen-1]
-                    match keyAlg with
-                    | "ssh-ed25519" ->
-                        if keyData.Length < 4 then
-                            false
-                        else
-                            let keyLen = readInt32BE keyData 0
-                            if keyLen < 0 || keyData.Length < 4 + keyLen then
-                                false
-                            else
-                                let rawKey = keyData.[4..4+keyLen-1]
-                                verifyEd25519 rawKey data signature
-                    | "ssh-rsa" ->
-                        let readMpint (mpintData: byte[]) (offset: int) =
-                            if offset + 4 > mpintData.Length then Option.None
-                            else
-                                let len = readInt32BE mpintData offset
-                                if len < 0 || offset + 4 + len > mpintData.Length then Option.None
-                                else
-                                    let value = mpintData.[offset+4..offset+4+len-1]
-                                    let trimmed =
-                                        if value.Length > 0 && value.[0] = 0uy then value.[1..]
-                                        else value
-                                    Option.Some(trimmed, offset + 4 + len)
-                        match readMpint keyData 0 with
-                        | Option.None -> false
-                        | Option.Some(exponent, nextOffset) ->
-                            match readMpint keyData nextOffset, parseRsaExponent exponent with
-                            | Option.Some(modulus, _), Option.Some expInt ->
-                                let b = requireBackend ()
-                                let hashAlg =
-                                    match sigAlg with
-                                    | "rsa-sha2-512" -> 5
-                                    | "rsa-sha2-256" -> 3
-                                    | "ssh-rsa" -> 1
-                                    | _ -> 0
-                                if hashAlg = 0 then false
-                                else
-                                    let digest = b.Hash hashAlg data
-                                    b.RsaPkcs1Verify signature modulus expInt digest hashAlg
-                            | _ -> false
+                  (keyAlg = "ssh-rsa" && (sigAlg = "rsa-sha2-256" || sigAlg = "rsa-sha2-512"))) ->
+            match tryReadLengthPrefixed sigData 0 with
+            | Option.Some(signature, sigNext) when sigNext = sigData.Length ->
+                match keyAlg with
+                | "ssh-ed25519" ->
+                    match tryReadLengthPrefixed keyData 0 with
+                    | Option.Some(rawKey, keyNext) when keyNext = keyData.Length && rawKey.Length = 32 && signature.Length = 64 ->
+                        verifyEd25519 rawKey data signature
                     | _ -> false
+                | "ssh-rsa" ->
+                    match tryReadPositiveMpint keyData 0 with
+                    | Option.None -> false
+                    | Option.Some(exponent, nextOffset) ->
+                        match tryReadPositiveMpint keyData nextOffset, parseRsaExponent exponent with
+                        | Option.Some(modulus, endOffset), Option.Some expInt when endOffset = keyData.Length ->
+                            let b = requireBackend ()
+                            let hashAlg =
+                                match sigAlg with
+                                | "rsa-sha2-512" -> 5
+                                | "rsa-sha2-256" -> 3
+                                | _ -> 0
+                            if hashAlg = 0 then false
+                            else
+                                let digest = b.Hash hashAlg data
+                                b.RsaPkcs1Verify signature modulus expInt digest hashAlg
+                        | _ -> false
+                | _ -> false
+            | _ -> false
         | _ -> false
 #else
 open System
@@ -349,18 +367,29 @@ module Crypto =
         let privateKey = (keyPair.Private :?> X25519PrivateKeyParameters).GetEncoded()
         (publicKey, privateKey)
 
+    let private isAllZeroConstantTime (bytes: byte[]) =
+        let mutable acc = 0uy
+        for i = 0 to bytes.Length - 1 do
+            acc <- acc ||| bytes.[i]
+        acc = 0uy
+
     let computeCurve25519SharedSecret (privateKey: byte[]) (peerPublicKey: byte[]) =
-        try
-            let privKeyParams = X25519PrivateKeyParameters(privateKey, 0)
-            let pubKeyParams = X25519PublicKeyParameters(peerPublicKey, 0)
-            let agreement = X25519Agreement()
-            agreement.Init(privKeyParams)
-            let sharedSecret = Array.zeroCreate<byte> agreement.AgreementSize
-            agreement.CalculateAgreement(pubKeyParams, sharedSecret, 0)
-            Option.Some(sharedSecret)
-        with ex ->
-            printfn "computeCurve25519SharedSecret error: %s" ex.Message
+        if isNull privateKey || isNull peerPublicKey || privateKey.Length <> 32 || peerPublicKey.Length <> 32 then
             Option.None
+        else
+            try
+                let privKeyParams = X25519PrivateKeyParameters(privateKey, 0)
+                let pubKeyParams = X25519PublicKeyParameters(peerPublicKey, 0)
+                let agreement = X25519Agreement()
+                agreement.Init(privKeyParams)
+                let sharedSecret = Array.zeroCreate<byte> agreement.AgreementSize
+                agreement.CalculateAgreement(pubKeyParams, sharedSecret, 0)
+                if sharedSecret.Length <> 32 || isAllZeroConstantTime sharedSecret then
+                    Option.None
+                else
+                    Option.Some(sharedSecret)
+            with _ ->
+                Option.None
 
     // Ed25519 operations using NSec
     let generateEd25519KeyPair () =
@@ -643,22 +672,53 @@ module Crypto =
                 let signature = signRsaSha256 parameters data
                 buildRsaSignatureBlob "rsa-sha2-256" signature
 
-    // Parse SSH public key blob to extract algorithm name and raw key data
-    let parsePublicKeyBlob (blob: byte[]) =
-        if blob.Length < 4 then
+    let private tryReadUInt32BE (buf: byte[]) (offset: int) : uint32 option =
+        if isNull buf || offset < 0 || int64 offset + 4L > int64 buf.Length then
             Option.None
         else
-            let algorithmNameLen =
-                let lenBytes = blob.[0..3]
-                if BitConverter.IsLittleEndian then
-                    Array.Reverse(lenBytes)
-                BitConverter.ToInt32(ReadOnlySpan(lenBytes))
-            if blob.Length < 4 + algorithmNameLen then
+            let v =
+                ((uint32 buf.[offset]) <<< 24)
+                ||| ((uint32 buf.[offset + 1]) <<< 16)
+                ||| ((uint32 buf.[offset + 2]) <<< 8)
+                ||| (uint32 buf.[offset + 3])
+            Option.Some v
+
+    let private tryReadLengthPrefixed (buf: byte[]) (offset: int) : (byte[] * int) option =
+        match tryReadUInt32BE buf offset with
+        | Option.None -> Option.None
+        | Option.Some ulen ->
+            let len64 = int64 ulen
+            let start64 = int64 offset + 4L
+            let end64 = start64 + len64
+            if len64 > int64 Int32.MaxValue || end64 > int64 buf.Length then
                 Option.None
             else
-                let algorithmName = System.Text.Encoding.ASCII.GetString(blob, 4, algorithmNameLen)
-                let remainder = blob.[4 + algorithmNameLen..]
-                Option.Some(algorithmName, remainder)
+                let len = int len64
+                let start = int start64
+                let out = Array.zeroCreate<byte> len
+                if len > 0 then Array.Copy(buf, start, out, 0, len)
+                Option.Some(out, int end64)
+
+    let private tryReadPositiveMpint (buf: byte[]) (offset: int) : (byte[] * int) option =
+        match tryReadLengthPrefixed buf offset with
+        | Option.None -> Option.None
+        | Option.Some(raw, nextOffset) ->
+            if raw.Length = 0 then Option.None
+            elif (raw.[0] &&& 0x80uy) <> 0uy then Option.None
+            elif raw.[0] = 0uy then
+                if raw.Length < 2 || (raw.[1] &&& 0x80uy) = 0uy then Option.None
+                else Option.Some(raw.[1..], nextOffset)
+            else
+                Option.Some(raw, nextOffset)
+
+    // Parse SSH public key blob to extract algorithm name and raw key data
+    let parsePublicKeyBlob (blob: byte[]) =
+        match tryReadLengthPrefixed blob 0 with
+        | Option.None -> Option.None
+        | Option.Some(algBytes, nextOffset) ->
+            let algorithmName = System.Text.Encoding.ASCII.GetString(algBytes)
+            let remainder = blob.[nextOffset..]
+            Option.Some(algorithmName, remainder)
 
     /// Verify a signature only when its algorithm matches the negotiated or requested algorithm.
     let verifyPublicKeySignature (expectedAlgorithm: string) (publicKeyBlob: byte[]) (signatureBlob: byte[]) (data: byte[]) =
@@ -666,76 +726,43 @@ module Crypto =
         | Option.Some(keyAlg, keyData), Option.Some(sigAlg, sigData)
             when sigAlg = expectedAlgorithm &&
                  ((keyAlg = "ssh-ed25519" && sigAlg = "ssh-ed25519") ||
-                  (keyAlg = "ssh-rsa" && (sigAlg = "ssh-rsa" || sigAlg = "rsa-sha2-256" || sigAlg = "rsa-sha2-512"))) ->
-            // Extract actual signature from sigData (it's length-prefixed)
-            if sigData.Length < 4 then
-                false
-            else
-                let sigLen =
-                    let lenBytes = sigData.[0..3]
-                    if BitConverter.IsLittleEndian then
-                        Array.Reverse(lenBytes)
-                    BitConverter.ToInt32(ReadOnlySpan(lenBytes))
-                if sigData.Length < 4 + sigLen then
-                    false
-                else
-                    let signature = sigData.[4..4+sigLen-1]
-                    match keyAlg with
-                    | "ssh-ed25519" ->
-                        // keyData is: uint32 length || raw_public_key (32 bytes)
-                        if keyData.Length < 4 then
-                            false
-                        else
-                            let keyLen =
-                                let lenBytes = keyData.[0..3]
-                                if BitConverter.IsLittleEndian then
-                                    Array.Reverse(lenBytes)
-                                BitConverter.ToInt32(ReadOnlySpan(lenBytes))
-                            if keyData.Length < 4 + keyLen then
-                                false
-                            else
-                                let rawKey = keyData.[4..4+keyLen-1]
-                                verifyEd25519 rawKey data signature
-                    | "ssh-rsa" ->
-                        // Parse RSA public key: mpint e || mpint n
-                        // For now, use the whole blob with RSA
+                  (keyAlg = "ssh-rsa" && (sigAlg = "rsa-sha2-256" || sigAlg = "rsa-sha2-512"))) ->
+            // Extract actual signature from sigData (length-prefixed, no trailing bytes)
+            match tryReadLengthPrefixed sigData 0 with
+            | Option.Some(signature, sigNext) when sigNext = sigData.Length ->
+                match keyAlg with
+                | "ssh-ed25519" ->
+                    // keyData is: uint32 length || raw_public_key (exactly 32 bytes, no trailing bytes)
+                    match tryReadLengthPrefixed keyData 0 with
+                    | Option.Some(rawKey, keyNext) when keyNext = keyData.Length && rawKey.Length = 32 && signature.Length = 64 ->
                         try
-                            use rsa = RSA.Create()
-                            // We need to reconstruct the RSA key from e and n
-                            // keyData format: uint32 e_len || e || uint32 n_len || n
-                            let readMpint (mpintData: byte[]) offset =
-                                let len =
-                                    let lenBytes = mpintData.[offset..offset+3]
-                                    if BitConverter.IsLittleEndian then
-                                        Array.Reverse(lenBytes)
-                                    BitConverter.ToInt32(ReadOnlySpan(lenBytes))
-                                let value = mpintData.[offset+4..offset+4+len-1]
-                                // Remove leading zero if present
-                                let trimmed =
-                                    if value.Length > 0 && value.[0] = 0uy then
-                                        value.[1..]
-                                    else
-                                        value
-                                (trimmed, offset + 4 + len)
-
-                            let (exponent, nextOffset) = readMpint keyData 0
-                            let (modulus, _) = readMpint keyData nextOffset
-
-                            let parameters = RSAParameters(
-                                Exponent = exponent,
-                                Modulus = modulus
-                            )
-                            rsa.ImportParameters(parameters)
-
-                            match sigAlg with
-                            | "rsa-sha2-512" ->
-                                rsa.VerifyData(data, signature, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
-                            | "rsa-sha2-256" ->
-                                rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
-                            | "ssh-rsa" ->
-                                rsa.VerifyData(data, signature, HashAlgorithmName.SHA1, RSASignaturePadding.Pkcs1)
-                            | _ -> false
+                            verifyEd25519 rawKey data signature
                         with _ -> false
                     | _ -> false
+                | "ssh-rsa" ->
+                    // Parse RSA public key: canonical positive mpint e || mpint n, no trailing bytes
+                    try
+                        match tryReadPositiveMpint keyData 0 with
+                        | Option.None -> false
+                        | Option.Some(exponent, nextOffset) ->
+                            match tryReadPositiveMpint keyData nextOffset with
+                            | Option.Some(modulus, endOffset) when endOffset = keyData.Length ->
+                                use rsa = RSA.Create()
+                                let parameters = RSAParameters(
+                                    Exponent = exponent,
+                                    Modulus = modulus
+                                )
+                                rsa.ImportParameters(parameters)
+
+                                match sigAlg with
+                                | "rsa-sha2-512" ->
+                                    rsa.VerifyData(data, signature, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
+                                | "rsa-sha2-256" ->
+                                    rsa.VerifyData(data, signature, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1)
+                                | _ -> false
+                            | _ -> false
+                    with _ -> false
+                | _ -> false
+            | _ -> false
         | _ -> false
 #endif

@@ -2,7 +2,9 @@ module Program
 
 open System
 open System.Text
+open System.Net
 open System.Net.Sockets
+open System.Security.Cryptography
 open System.Collections.Concurrent
 open System.Threading
 open Rbt.Ssh
@@ -14,17 +16,66 @@ let rot13 (s: string) =
         | c when c >= 'A' && c <= 'Z' -> char ((int c - int 'A' + 13) % 26 + int 'A')
         | _ -> c)
 
+let private constantTimeStringEquals (expected: string) (actual: string) =
+    let expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes expected)
+    let actualHash = SHA256.HashData(Encoding.UTF8.GetBytes actual)
+    CryptographicOperations.FixedTimeEquals(ReadOnlySpan(expectedHash), ReadOnlySpan(actualHash))
+
+let private tryParseAuthorizedKey (line: string) =
+    let trimmed = line.Trim()
+    if String.IsNullOrWhiteSpace trimmed then None
+    else
+        let parts = trimmed.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries)
+        if parts.Length < 2 then None
+        else
+            try
+                let blob = Convert.FromBase64String(parts.[1])
+                match Crypto.parsePublicKeyBlob blob with
+                | Some (keyAlg, _) when keyAlg = Algorithms.HOSTKEY_SSH_ED25519 || keyAlg = Algorithms.HOSTKEY_SSH_RSA ->
+                    Some blob
+                | _ -> None
+            with _ -> None
+
 // Each connection has its own channel namespace and serialized transport.
 let runServer () =
     let hostKey = Crypto.createEd25519HostKey()
     let config = { ServerConfig.defaults with ListenPort = 2222; HostKeys = [ hostKey ] }
+    let configuredUser = Environment.GetEnvironmentVariable("RBT_SSH_USER")
+    let configuredPassword = Environment.GetEnvironmentVariable("RBT_SSH_PASSWORD")
+    let configuredPubKey =
+        match Environment.GetEnvironmentVariable("RBT_SSH_AUTHORIZED_KEY") with
+        | null | "" -> None
+        | raw -> tryParseAuthorizedKey raw
+    let hasPasswordAuth =
+        not (String.IsNullOrEmpty configuredUser) && not (String.IsNullOrEmpty configuredPassword)
     let auth = {
-        ValidatePassword = fun _ _ -> async { return Accepted }
-        ValidatePublicKey = fun _ _ _ -> async { return Rejected }
+        ValidatePassword = fun user password -> async {
+            if hasPasswordAuth then
+                let userOk = constantTimeStringEquals configuredUser user
+                let passOk = constantTimeStringEquals configuredPassword password
+                if userOk && passOk then return Accepted
+                else return Rejected
+            else
+                return Rejected
+        }
+        ValidatePublicKey = fun user _alg publicKeyBlob -> async {
+            match configuredPubKey with
+            | Some expectedBlob when not (String.IsNullOrEmpty configuredUser) ->
+                let userOk = constantTimeStringEquals configuredUser user
+                let keyOk =
+                    expectedBlob.Length = publicKeyBlob.Length &&
+                    CryptographicOperations.FixedTimeEquals(ReadOnlySpan(expectedBlob), ReadOnlySpan(publicKeyBlob))
+                if userOk && keyOk then return Accepted
+                else return Rejected
+            | _ ->
+                return Rejected
+        }
     }
-    let listener = new TcpListener(System.Net.IPAddress.Any, config.ListenPort)
+    let listener = new TcpListener(IPAddress.Loopback, config.ListenPort)
     listener.Start()
-    printfn "SSH Rot13 Server listening on port %d" config.ListenPort
+    printfn "SSH Rot13 Server listening on 127.0.0.1:%d" config.ListenPort
+    if not hasPasswordAuth && configuredPubKey.IsNone then
+        printfn "WARNING: No credentials configured (set RBT_SSH_USER + RBT_SSH_PASSWORD or RBT_SSH_AUTHORIZED_KEY); all authentication attempts will be rejected."
     printfn "Host key fingerprint: %s" (PrivateKeyFile.fingerprint hostKey.PublicKeyBlob)
     let handleClient (client: TcpClient) = async {
         use client = client
