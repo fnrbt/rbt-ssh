@@ -444,40 +444,110 @@ module Crypto =
         rsa.ImportRSAPublicKey(ReadOnlySpan(publicKeyBlob), &bytesRead)
         rsa.VerifyData(data, signature, HashAlgorithmName.SHA512, RSASignaturePadding.Pkcs1)
 
-    // AES-256-CTR encryption/decryption
-    // CTR mode processes blocks by encrypting counter and XORing with plaintext
-    let aesCtrTransform (key: byte[]) (iv: byte[]) (data: byte[]) =
-        use aes = Aes.Create()
-        aes.Key <- key
-        aes.Mode <- CipherMode.ECB  // We implement CTR manually
-        aes.Padding <- PaddingMode.None
+    let mutable private aesCreateCount = 0L
 
-        let counter = Array.copy iv
-        let output = Array.zeroCreate<byte> data.Length
-        let blockSize = 16
+    /// Total number of Aes.Create() instances constructed (diagnostic counter).
+    let getAesCreateCount () = System.Threading.Interlocked.Read(&aesCreateCount)
+
+    /// Reset diagnostic Aes.Create() counter.
+    let resetAesCreateCount () = System.Threading.Interlocked.Exchange(&aesCreateCount, 0L) |> ignore
+
+    /// Persistent AES-256-CTR cipher instance that caches the Aes object and
+    /// ECB encryptor across all blocks and packets, encrypting/decrypting in-place
+    /// with zero per-block or per-packet Aes.Create() allocations.
+    type Aes256CtrCipher(key: byte[]) =
+        let aes =
+            System.Threading.Interlocked.Increment(&aesCreateCount) |> ignore
+            let a = Aes.Create()
+            a.Key <- key
+            a.Mode <- CipherMode.ECB
+            a.Padding <- PaddingMode.None
+            a
         let encryptor = aes.CreateEncryptor()
+        let keystream = Array.zeroCreate<byte> 16
+        let mutable disposed = false
 
-        let incrementCounter () =
-            // Increment counter as big-endian
+        let incrementCounter (counter: byte[]) =
             let mutable carry = 1
-            for i = blockSize - 1 downto 0 do
+            for i = 15 downto 0 do
                 if carry > 0 then
                     let sum = int counter.[i] + carry
                     counter.[i] <- byte (sum &&& 0xFF)
                     carry <- sum >>> 8
 
-        let mutable offset = 0
-        while offset < data.Length do
-            let blockLen = min blockSize (data.Length - offset)
-            let encryptedCounter = Array.zeroCreate<byte> blockSize
-            encryptor.TransformBlock(counter, 0, blockSize, encryptedCounter, 0) |> ignore
+        /// Encrypt or decrypt `data.[offset .. offset + length - 1]` in-place,
+        /// advancing `iv` in-place by ceil(length / 16) blocks.
+        member _.TransformInPlace(iv: byte[], data: byte[], offset: int, length: int) =
+            let mutable pos = 0
+            while pos < length do
+                let blockLen = min 16 (length - pos)
+                encryptor.TransformBlock(iv, 0, 16, keystream, 0) |> ignore
+                for i = 0 to blockLen - 1 do
+                    data.[offset + pos + i] <- data.[offset + pos + i] ^^^ keystream.[i]
+                incrementCounter iv
+                pos <- pos + 16
 
-            for i = 0 to blockLen - 1 do
-                output.[offset + i] <- data.[offset + i] ^^^ encryptedCounter.[i]
+        interface IDisposable with
+            member _.Dispose() =
+                if not disposed then
+                    disposed <- true
+                    CryptographicOperations.ZeroMemory(Span<byte>(keystream))
+                    encryptor.Dispose()
+                    aes.Dispose()
 
-            incrementCounter()
-            offset <- offset + blockSize
+    /// Persistent incremental HMAC-SHA2-256 instance avoiding per-packet
+    /// HMACSHA256 allocation and `Array.append seqBytes packet` payload copies.
+    type IncrementalHmacSha256(key: byte[]) =
+        let hasher = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, key)
+        let seqBuf = Array.zeroCreate<byte> 4
+        let macScratch = Array.zeroCreate<byte> 32
+        let mutable disposed = false
 
+        let writeSeq (seq: uint32) =
+            seqBuf.[0] <- byte (seq >>> 24)
+            seqBuf.[1] <- byte (seq >>> 16)
+            seqBuf.[2] <- byte (seq >>> 8)
+            seqBuf.[3] <- byte seq
+
+        /// Compute HMAC-SHA256(seq || packetBuf[packetOff..packetOff+packetLen-1])
+        /// directly into dst[dstOff..dstOff+31] with zero payload copy.
+        member _.ComputePacketMac(seq: uint32, packetBuf: byte[], packetOff: int, packetLen: int, dst: byte[], dstOff: int) =
+            writeSeq seq
+            hasher.AppendData(ReadOnlySpan<byte>(seqBuf, 0, 4))
+            hasher.AppendData(ReadOnlySpan<byte>(packetBuf, packetOff, packetLen))
+            let mutable written = 0
+            if not (hasher.TryGetHashAndReset(Span<byte>(dst, dstOff, 32), &written)) || written <> 32 then
+                failwith "HMAC-SHA256 output buffer size mismatch"
+
+        /// Verify HMAC-SHA256(seq || packetBuf[packetOff..packetOff+packetLen-1])
+        /// against expectedMac in constant time with zero payload copy.
+        member _.VerifyPacketMac(seq: uint32, packetBuf: byte[], packetOff: int, packetLen: int, expectedMac: ReadOnlySpan<byte>) =
+            if expectedMac.Length <> 32 then false
+            else
+                writeSeq seq
+                hasher.AppendData(ReadOnlySpan<byte>(seqBuf, 0, 4))
+                hasher.AppendData(ReadOnlySpan<byte>(packetBuf, packetOff, packetLen))
+                let mutable written = 0
+                if not (hasher.TryGetHashAndReset(Span<byte>(macScratch, 0, 32), &written)) || written <> 32 then
+                    false
+                else
+                    CryptographicOperations.FixedTimeEquals(ReadOnlySpan<byte>(macScratch, 0, 32), expectedMac)
+
+        interface IDisposable with
+            member _.Dispose() =
+                if not disposed then
+                    disposed <- true
+                    CryptographicOperations.ZeroMemory(Span<byte>(seqBuf))
+                    CryptographicOperations.ZeroMemory(Span<byte>(macScratch))
+                    hasher.Dispose()
+
+    // AES-256-CTR encryption/decryption
+    // CTR mode processes blocks by encrypting counter and XORing with plaintext
+    let aesCtrTransform (key: byte[]) (iv: byte[]) (data: byte[]) =
+        use cipher = new Aes256CtrCipher(key)
+        let counter = Array.copy iv
+        let output = Array.copy data
+        cipher.TransformInPlace(counter, output, 0, output.Length)
         output
 
     // For CTR mode, encryption and decryption are the same operation
